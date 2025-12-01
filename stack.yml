@@ -1,0 +1,561 @@
+# version: "3.8"
+
+# networks:
+#   datalake-network:
+#     external: true
+
+# volumes:
+#   minio-data:
+#   kafka-data:
+#   influx-data:
+#   prometheus-data:
+#   grafana-data:
+#   loki-data:
+#   airflow-data:
+
+# # ---- Swarm CONFIGS (no host-path binds) ----
+# configs:
+#   trino-iceberg-properties:
+#     file: ./conf/trino/catalog/iceberg.properties
+#   prometheus-config:
+#     file: ./conf/prometheus/prometheus.yml
+#   loki-config:
+#     file: ./conf/loki/local-config.yaml
+#   promtail-config:
+#     file: ./conf/loki/promtail-config.yaml
+#   spark-pipeline-bronze:
+#     file: ./jobs/spark_pipeline_bronze.py
+#   spark-pipeline-silver:
+#     file: ./jobs/spark_pipeline_silver.py
+
+# services:
+#   # ---------- STORAGE ----------
+#   minio:
+#     image: minio/minio:latest
+#     command: server /data --console-address ":9001"
+#     environment:
+#       MINIO_ROOT_USER: "admin"
+#       MINIO_ROOT_PASSWORD: "admin12345"
+#     volumes:
+#       - minio-data:/data
+#     ports: ["9000:9000", "9001:9001"]
+#     networks: [datalake-network]
+#     healthcheck:
+#       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+#       interval: 5s
+#       timeout: 3s
+#       retries: 30
+#     deploy: { replicas: 1 }
+
+#   minio-setup:
+#     image: minio/mc:latest
+#     networks: [datalake-network]
+#     entrypoint: ["/bin/sh", "-c"]
+#     command: |
+#       set -e
+#       echo "Waiting for MinIO at http://minio:9000 ..."
+#       until mc alias set local http://minio:9000 admin admin12345; do
+#         echo "MinIO not ready yet. Retrying in 2s..."
+#         sleep 2
+#       done
+#       echo "Creating buckets (idempotent)..."
+#       mc mb -p local/farmfuture-raw || true
+#       mc mb -p local/farmfuture-silver || true
+#       mc mb -p local/farmfuture-gold || true
+#       mc mb -p local/iceberg-warehouse || true
+#       echo "MinIO bootstrap complete."
+#     deploy:
+#       replicas: 1
+#       restart_policy:
+#         condition: on-failure
+#         delay: 5s
+#         max_attempts: 20
+
+#   # ---------- KAFKA (Apache, single-node KRaft) ----------
+#   kafka:
+#     image: apache/kafka:3.7.0
+#     networks: [datalake-network]
+#     ports: ["9092:9092"]
+#     environment:
+#       KAFKA_NODE_ID: 1
+#       KAFKA_PROCESS_ROLES: controller,broker
+#       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+#       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+#       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+#       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+#       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+#       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+#       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+#       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+#       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+#     deploy: { replicas: 1 }
+
+#   kafka-ui:
+#     image: provectuslabs/kafka-ui:latest
+#     environment:
+#       KAFKA_CLUSTERS_0_NAME: local
+#       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+#     ports: ["8085:8080"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   kafka-init:
+#     image: apache/kafka:3.7.0
+#     networks: [datalake-network]
+#     entrypoint: []
+#     command:
+#       - /bin/sh
+#       - -lc
+#       - >
+#         while ! /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1;
+#         do echo "Kafka not ready yet. Retrying in 2s..."; sleep 2; done;
+#         echo "Creating topics (idempotent)...";
+#         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic sensors_raw --partitions 3 --replication-factor 1;
+#         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_device_raw --partitions 3 --replication-factor 1;
+#         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_api_raw --partitions 3 --replication-factor 1;
+#         echo "Topics now present:";
+#         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+#     deploy:
+#       replicas: 1
+#       restart_policy:
+#         condition: none
+
+#   # ---------- ICEBERG REST CATALOG ----------
+#   iceberg-rest:
+#     image: tabulario/iceberg-rest:latest
+#     environment:
+#       CATALOG_WAREHOUSE: s3://iceberg-warehouse/
+#       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+#       CATALOG_S3__ENDPOINT: http://minio:9000
+#       CATALOG_S3__ACCESS__KEY__ID: admin
+#       CATALOG_S3__SECRET__ACCESS__KEY: admin12345
+#       CATALOG_S3__PATH__STYLE__ACCESS: "true"
+#     networks: [datalake-network]
+#     ports: ["8181:8181"]
+#     deploy: { replicas: 1 }
+
+#   # ---------- QUERY ENGINE ----------
+#   trino:
+#     image: trinodb/trino:441
+#     depends_on: [iceberg-rest]
+#     ports: ["8090:8080"]
+#     healthcheck:
+#       disable: true
+#     configs:
+#       - source: trino-iceberg-properties
+#         target: /etc/trino/catalog/iceberg.properties
+#         mode: 0444
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   # ---------- SPARK ----------
+#   spark-master:
+#     image: apache/spark:3.5.1
+#     command:
+#       ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+#     environment:
+#       SPARK_NO_DAEMONIZE: "true"
+#       SPARK_MASTER_HOST: "0.0.0.0"
+#       SPARK_MASTER_PORT: "7077"
+#       SPARK_MASTER_WEBUI_PORT: "8080"
+#       SPARK_DAEMON_JAVA_OPTS: "-Dspark.port.maxRetries=64"
+#     networks: [datalake-network]
+#     ports:
+#       - "7077:7077" # RPC
+#       - "8081:8080" # Master UI on host 8081
+#     volumes:
+#       - ./jobs:/opt/spark/jobs
+#     deploy: { replicas: 1 }
+
+#   spark-worker:
+#     image: apache/spark:3.5.1
+#     command:
+#       [
+#         "/opt/spark/bin/spark-class",
+#         "org.apache.spark.deploy.worker.Worker",
+#         "spark://spark-master:7077",
+#       ]
+#     environment:
+#       SPARK_NO_DAEMONIZE: "true"
+#       SPARK_WORKER_CORES: "12"
+#       SPARK_WORKER_MEMORY: "64g"
+#       SPARK_WORKER_PORT: "7001"
+#       SPARK_WORKER_WEBUI_PORT: "8082"
+#       SPARK_DAEMON_JAVA_OPTS: "-Dspark.port.maxRetries=64"
+#     networks: [datalake-network]
+#     volumes:
+#       - ./jobs:/opt/spark/jobs
+#     deploy: { replicas: 1 }
+
+#   # ---------- INFLUXDB ----------
+#   influxdb:
+#     image: influxdb:2.7
+#     volumes: ["influx-data:/var/lib/influxdb2"]
+#     ports: ["8086:8086"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   # ---------- OBSERVABILITY ----------
+#   prometheus:
+#     image: prom/prometheus:latest
+#     volumes:
+#       - prometheus-data:/prometheus
+#     configs:
+#       - source: prometheus-config
+#         target: /etc/prometheus/prometheus.yml
+#         mode: 0444
+#     ports: ["9090:9090"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   grafana:
+#     image: grafana/grafana:latest
+#     volumes:
+#       - grafana-data:/var/lib/grafana
+#     ports: ["3000:3000"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   loki:
+#     image: grafana/loki:2.9.8
+#     command: -config.file=/etc/loki/local-config.yaml
+#     volumes:
+#       - ./conf/loki:/etc/loki # keep this
+#       - loki-data:/loki # persist data
+#     ports: ["3100:3100"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   promtail:
+#     image: grafana/promtail:2.9.8
+#     command: -config.file=/etc/promtail/config.yaml
+#     configs:
+#       - source: promtail-config
+#         target: /etc/promtail/config.yaml
+#         mode: 0444
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   node-exporter:
+#     image: prom/node-exporter:latest
+#     ports: ["9100:9100"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   cadvisor:
+#     image: gcr.io/cadvisor/cadvisor:v0.49.1
+#     ports: ["8089:8080"]
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+#   # ---------- AIRFLOW (optional) ----------
+#   airflow:
+#     image: apache/airflow:2.10.2
+#     environment:
+#       - _PIP_ADDITIONAL_REQUIREMENTS=
+#     volumes:
+#       - airflow-data:/opt/airflow
+#     networks: [datalake-network]
+#     deploy: { replicas: 1 }
+
+version: "3.8"
+
+networks:
+  datalake-network:
+    external: true
+
+volumes:
+  minio-data:
+  kafka-data:
+  influx-data:
+  prometheus-data:
+  grafana-data:
+  loki-data:
+  airflow-data:
+  spark-ivy-cache: {} # <-- writable Ivy cache for Spark --packages
+
+# ---- Swarm CONFIGS (no host-path binds) ----
+configs:
+  trino-iceberg-properties:
+    file: ./conf/trino/catalog/iceberg.properties
+  prometheus-config:
+    file: ./conf/prometheus/prometheus.yml
+  loki-config:
+    file: ./conf/loki/local-config.yaml
+  promtail-config:
+    file: ./conf/loki/promtail-config.yaml
+  spark-pipeline-bronze:
+    file: ./jobs/spark_pipeline_bronze.py
+  spark-pipeline-silver:
+    file: ./jobs/spark_pipeline_silver.py
+  run-bronze-script:
+    file: ./jobs/run_bronze.sh
+  run-silver-script:
+    file: ./jobs/run_silver.sh
+
+services:
+  # ---------- STORAGE ----------
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "admin"
+      MINIO_ROOT_PASSWORD: "admin12345"
+    volumes:
+      - minio-data:/data
+    ports: ["9000:9000", "9001:9001"]
+    networks: [datalake-network]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    deploy: { replicas: 1 }
+
+  minio-setup:
+    image: minio/mc:latest
+    networks: [datalake-network]
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      set -e
+      echo "Waiting for MinIO at http://minio:9000 ..."
+      until mc alias set local http://minio:9000 admin admin12345; do
+        echo "MinIO not ready yet. Retrying in 2s..."
+        sleep 2
+      done
+      echo "Creating buckets (idempotent)..."
+      mc mb -p local/farmfuture-raw || true
+      mc mb -p local/farmfuture-silver || true
+      mc mb -p local/farmfuture-gold || true
+      mc mb -p local/iceberg-warehouse || true
+      echo "MinIO bootstrap complete."
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 20
+
+  # ---------- KAFKA (Apache, single-node KRaft) ----------
+  kafka:
+    image: apache/kafka:3.7.0
+    networks: [datalake-network]
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: controller,broker
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+    deploy: { replicas: 1 }
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports: ["8085:8080"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  kafka-init:
+    image: apache/kafka:3.7.0
+    networks: [datalake-network]
+    entrypoint: []
+    command:
+      - /bin/sh
+      - -lc
+      - >
+        while ! /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1;
+        do echo "Kafka not ready yet. Retrying in 2s..."; sleep 2; done;
+        echo "Creating topics (idempotent)...";
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic sensors_raw --partitions 3 --replication-factor 1;
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_device_raw --partitions 3 --replication-factor 1;
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic weather_api_raw --partitions 3 --replication-factor 1;
+        echo "Topics now present:";
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: none
+
+  # ---------- ICEBERG REST CATALOG ----------
+  iceberg-rest:
+    image: tabulario/iceberg-rest:latest
+    environment:
+      CATALOG_WAREHOUSE: s3://iceberg-warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3__ENDPOINT: http://minio:9000
+      CATALOG_S3__ACCESS__KEY__ID: admin
+      CATALOG_S3__SECRET__ACCESS__KEY: admin12345
+      CATALOG_S3__PATH__STYLE__ACCESS: "true"
+    networks: [datalake-network]
+    ports: ["8181:8181"]
+    deploy: { replicas: 1 }
+
+  # ---------- QUERY ENGINE ----------
+  trino:
+    image: trinodb/trino:441
+    ports:
+      - "8090:8080"
+    healthcheck:
+      disable: true
+    volumes:
+      - ./conf/trino:/etc/trino # mounts config + jvm + node + catalog
+    networks:
+      - datalake-network
+    deploy:
+      replicas: 1
+
+  # ---------- SPARK ----------
+  spark-master:
+    image: apache/spark:3.5.1
+    command:
+      ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_MASTER_HOST: "0.0.0.0"
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8080"
+      SPARK_DAEMON_JAVA_OPTS: "-Dspark.port.maxRetries=64"
+    networks: [datalake-network]
+    ports:
+      - "7077:7077" # RPC
+      - "8081:8080" # Master UI on host 8081
+    volumes:
+      - ./jobs:/opt/spark/jobs
+    deploy: { replicas: 1 }
+
+  spark-worker:
+    image: apache/spark:3.5.1
+    command:
+      [
+        "/opt/spark/bin/spark-class",
+        "org.apache.spark.deploy.worker.Worker",
+        "spark://spark-master:7077",
+      ]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: "12"
+      SPARK_WORKER_MEMORY: "64g"
+      SPARK_WORKER_PORT: "7001"
+      SPARK_WORKER_WEBUI_PORT: "8082"
+      SPARK_DAEMON_JAVA_OPTS: "-Dspark.port.maxRetries=64"
+    networks: [datalake-network]
+    volumes:
+      - ./jobs:/opt/spark/jobs
+    deploy: { replicas: 1 }
+
+  # ---------- SPARK JOB RUNNERS (FIXED) ----------
+  spark-bronze:
+    image: apache/spark:3.5.1
+    user: "0"
+    networks: [datalake-network]
+    configs:
+      - source: spark-pipeline-bronze
+        target: /opt/spark/jobs/spark_pipeline_bronze.py
+      - source: run-bronze-script
+        target: /opt/spark/jobs/run_bronze.sh
+    volumes:
+      - spark-ivy-cache:/home/spark/.ivy2
+    entrypoint: ["bash", "/opt/spark/jobs/run_bronze.sh"]
+    deploy:
+      mode: replicated
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  spark-silver:
+    image: apache/spark:3.5.1
+    user: "0"
+    networks: [datalake-network]
+    configs:
+      - source: spark-pipeline-silver
+        target: /opt/spark/jobs/spark_pipeline_silver.py
+      - source: run-silver-script
+        target: /opt/spark/jobs/run_silver.sh
+    volumes:
+      - spark-ivy-cache:/home/spark/.ivy2
+    entrypoint: ["bash", "/opt/spark/jobs/run_silver.sh"]
+    deploy:
+      mode: replicated
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  # ---------- INFLUXDB ----------
+  influxdb:
+    image: influxdb:2.7
+    volumes: ["influx-data:/var/lib/influxdb2"]
+    ports: ["8086:8086"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  # ---------- OBSERVABILITY ----------
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - prometheus-data:/prometheus
+    configs:
+      - source: prometheus-config
+        target: /etc/prometheus/prometheus.yml
+        mode: 0444
+    ports: ["9090:9090"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  grafana:
+    image: grafana/grafana:latest
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  loki:
+    image: grafana/loki:2.9.8
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./conf/loki:/etc/loki
+      - loki-data:/loki
+    ports: ["3100:3100"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  promtail:
+    image: grafana/promtail:2.9.8
+    command: -config.file=/etc/promtail/config.yaml
+    configs:
+      - source: promtail-config
+        target: /etc/promtail/config.yaml
+        mode: 0444
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    ports: ["9100:9100"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    ports: ["8089:8080"]
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
+
+  # ---------- AIRFLOW (optional) ----------
+  airflow:
+    image: apache/airflow:2.10.2
+    environment:
+      - _PIP_ADDITIONAL_REQUIREMENTS=
+    volumes:
+      - airflow-data:/opt/airflow
+    networks: [datalake-network]
+    deploy: { replicas: 1 }
